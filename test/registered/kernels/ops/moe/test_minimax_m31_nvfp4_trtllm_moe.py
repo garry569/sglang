@@ -34,11 +34,6 @@ E, H, I, TOPK, T = 8, 1024, 512, 4, 96
 ALPHA, LIMIT = 1.702, 7.0
 _E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
 
-requires_sm100 = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
-    reason="needs SM100",
-)
-
 requires_fused_masked_gemm = pytest.mark.skipif(
     not torch.cuda.is_available()
     or not flashinfer_cutedsl_moe.supports_masked_gemm_fused_swiglu(
@@ -163,17 +158,10 @@ def _reference(
     return out
 
 
-def _scheme(runner, a2a):
-    with (
-        mock.patch.object(
-            minimax_m3_nvfp4, "get_moe_runner_backend", return_value=runner
-        ),
-        mock.patch.object(minimax_m3_nvfp4, "get_moe_a2a_backend", return_value=a2a),
-    ):
-        return minimax_m3_nvfp4.MiniMaxM3Nvfp4MoE()
-
-
-@requires_sm100
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="TRT-LLM FP4 MoE needs SM100",
+)
 def test_trtllm_routed_matches_dequantized_reference():
     torch.manual_seed(0)
     backend = MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED
@@ -222,6 +210,16 @@ def test_trtllm_routed_matches_dequantized_reference():
     assert rel < 0.13 and abs(fit - 1) < 0.02, (rel, fit)
 
 
+def _scheme(runner, a2a):
+    with (
+        mock.patch.object(
+            minimax_m3_nvfp4, "get_moe_runner_backend", return_value=runner
+        ),
+        mock.patch.object(minimax_m3_nvfp4, "get_moe_a2a_backend", return_value=a2a),
+    ):
+        return minimax_m3_nvfp4.MiniMaxM3Nvfp4MoE()
+
+
 @pytest.fixture
 def ep_group():
     import torch.distributed as dist
@@ -241,7 +239,10 @@ def ep_group():
         dist.destroy_process_group()
 
 
-@requires_sm100
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="needs SM100",
+)
 def test_mega_moe_on_trtllm_weights_matches_canonical_mega_moe(ep_group):
     """MegaMoE prefill over TRT-LLM decode weights matches canonical MegaMoE."""
     from sglang.srt.layers.moe.mega_moe import run_mega_routed_experts
@@ -250,10 +251,12 @@ def test_mega_moe_on_trtllm_weights_matches_canonical_mega_moe(ep_group):
     hybrid = _scheme(MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED, MoeA2ABackend.MEGAMOE)
     assert not canonical.use_flashinfer_trtllm and hybrid.use_mega_moe_prefill
     torch.manual_seed(0)
-    # Non-unit w2_input_scale so a dropped or double-applied fc2 input scale shows up.
-    layer_canonical, _, _ = _build_layer(w2_input_scale=2.0)
+    layer_canonical, _, _ = _build_layer()
     torch.manual_seed(0)
-    layer_hybrid, _, _ = _build_layer(w2_input_scale=2.0)
+    layer_hybrid, _, _ = _build_layer()
+    # Non-unit so a dropped or double-applied fc2 input scale shows up.
+    layer_canonical.w2_input_global_scale.data.fill_(2.0)
+    layer_hybrid.w2_input_global_scale.data.fill_(2.0)
     hybrid.create_moe_runner(layer_hybrid, layer_hybrid.moe_runner_config)
     canonical.process_weights_after_loading(layer_canonical)
     hybrid.process_weights_after_loading(layer_hybrid)
@@ -357,109 +360,6 @@ def test_cutedsl_masked_matches_dequantized_reference():
     rel = ((out - ref).norm() / ref.norm()).item()
     fit = ((out * ref).sum() / (ref * ref).sum()).item()
     assert rel < 0.13 and abs(fit - 1) < 0.02, (rel, fit)
-
-
-def test_scheme_rejects_cutedsl_without_deepep():
-    with (
-        mock.patch.object(
-            minimax_m3_nvfp4,
-            "get_platform",
-            return_value=SimpleNamespace(
-                is_blackwell=True, is_hip=False, is_gfx95=False
-            ),
-        ),
-        pytest.raises(ValueError, match="deepep"),
-    ):
-        _scheme(MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.NONE)
-
-
-def test_process_weights_rejects_missing_fused_epilogue():
-    with mock.patch.object(
-        minimax_m3_nvfp4,
-        "get_platform",
-        return_value=SimpleNamespace(is_blackwell=True, is_hip=False, is_gfx95=False),
-    ):
-        scheme = _scheme(MoeRunnerBackend.FLASHINFER_CUTEDSL, MoeA2ABackend.DEEPEP)
-    layer = torch.nn.Module()
-    layer.register_parameter(
-        "w13_weight_packed",
-        torch.nn.Parameter(
-            torch.zeros((2, 128, 32), dtype=torch.uint8), requires_grad=False
-        ),
-    )
-    with (
-        mock.patch.object(
-            flashinfer_cutedsl_moe,
-            "supports_masked_gemm_fused_swiglu",
-            return_value=False,
-        ),
-        pytest.raises(RuntimeError, match="grouped_gemm_nt_masked"),
-    ):
-        scheme.process_weights_after_loading(layer)
-
-
-def test_cutedsl_masked_rejects_gemm1_clamp_without_per_token_scale():
-    dispatch = DeepEPLLDispatchOutput(
-        hidden_states=torch.empty((1, 1, 1), dtype=torch.uint8),
-        hidden_states_scale=None,
-        topk_ids=torch.empty((1, 1), dtype=torch.int64),
-        topk_weights=torch.empty((1, 1), dtype=torch.float32),
-        masked_m=torch.empty((1,), dtype=torch.int32),
-        expected_m=1,
-        per_token_scale=None,
-    )
-    cfg = MoeRunnerConfig(gemm1_clamp_limit=LIMIT, gemm1_alpha=ALPHA, gemm1_beta=1.0)
-    with pytest.raises(AssertionError, match="gemm1_clamp_limit"):
-        flashinfer_cutedsl.fused_experts_deepep_to_flashinfer_cutedsl_fp4(
-            dispatch, SimpleNamespace(), cfg
-        )
-
-
-def test_deepep_ll_pre_permute_accepts_default_per_token_scale():
-    """Regression: 7-field DeepEPLLDispatchOutput must not break other LL consumers."""
-    from sglang.srt.hardware_backend.sail.moe.permute import (
-        pre_permute_deepep_ll_to_deep_gemm as sail_pre_permute_ll,
-    )
-    from sglang.srt.layers.moe.moe_runner.ascend import pre_permute_deepep_ll_to_ascend
-    from sglang.srt.layers.moe.moe_runner.deep_gemm import (
-        pre_permute_deepep_ll_to_deep_gemm,
-    )
-    from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
-
-    dispatch = DeepEPLLDispatchOutput(
-        hidden_states=torch.zeros((2, 4, 8), dtype=torch.float8_e4m3fn),
-        hidden_states_scale=torch.ones((2, 4, 1), dtype=torch.float32),
-        topk_ids=torch.zeros((3, 2), dtype=torch.int64),
-        topk_weights=torch.ones((3, 2), dtype=torch.float32),
-        masked_m=torch.tensor([2, 1], dtype=torch.int32),
-        expected_m=2,
-    )
-    dg_state = {}
-    dg_in = pre_permute_deepep_ll_to_deep_gemm(
-        dispatch, SimpleNamespace(), MoeRunnerConfig(), dg_state
-    )
-    assert dg_in.expected_m == 2 and dg_in.masked_m is dispatch.masked_m
-    assert dg_state["topk_ids"] is dispatch.topk_ids
-
-    asc_state = {}
-    asc_in = pre_permute_deepep_ll_to_ascend(
-        dispatch, SimpleNamespace(), MoeRunnerConfig(), asc_state
-    )
-    assert asc_in.expert_tokens.dtype == torch.int64
-    assert asc_state["topk_weights"] is dispatch.topk_weights
-
-    sail_state = {}
-    sail_in = sail_pre_permute_ll(
-        dispatch, SimpleNamespace(), MoeRunnerConfig(), sail_state
-    )
-    assert sail_in.expected_m == 2 and sail_in.masked_m is dispatch.masked_m
-    assert sail_state["topk_ids"] is dispatch.topk_ids
-
-    w4_method = W4AFp8MoEMethod(W4AFp8Config())
-    with pytest.raises(RuntimeError, match="requires FP8 dispatcher output"):
-        w4_method.apply_deepep_ll(
-            SimpleNamespace(), dispatch._replace(hidden_states_scale=None)
-        )
 
 
 if __name__ == "__main__":

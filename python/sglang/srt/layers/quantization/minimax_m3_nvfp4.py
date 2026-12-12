@@ -140,7 +140,6 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         self.use_marlin = not platform.is_blackwell and not self.requantizes_experts
         self.use_flashinfer_trtllm = (
             not self.use_marlin
-            and not self.requantizes_experts
             and get_moe_runner_backend().is_flashinfer_trtllm_routed()
         )
         self.use_mega_moe_prefill = (
@@ -349,7 +348,8 @@ class MiniMaxM3Nvfp4MoE(CompressedTensorsW4A4Nvfp4MoE):
         layer.g2_alphas = (w2_global_scale * w2_input_scale).reciprocal().contiguous()
         cfg = layer.moe_runner_config
         swiglu_oai = layer._minimax_activation == "swigluoai"
-        limit = cfg.gemm1_clamp_limit or cfg.swiglu_limit
+        # The runner rejects swiglu_limit; the M3 clamp comes in gemm1_clamp_limit.
+        limit = cfg.gemm1_clamp_limit
         layer.cutedsl_swiglu_params = (
             cfg.gemm1_alpha if swiglu_oai else 1.0,
             cfg.gemm1_beta if swiglu_oai else 0.0,

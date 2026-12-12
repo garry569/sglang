@@ -124,12 +124,20 @@ def _quantize_per_token_nvfp4(
         )
     from flashinfer import SfLayout, nvfp4_quantize
     from flashinfer.quantization.nvfp4_quantization_utils import (
+        current_nvfp4_4over6_config,
         nvfp4_per_token_scale_inv,
     )
 
-    # torch.full keeps the scale on device, so CUDA graph capture stays legal.
+    # Resolve the 4over6 recipe the same way nvfp4_quantize does when its
+    # nvfp4_4over6 argument is omitted (and as _make_per_token_global_scale in
+    # moe_runner/flashinfer_cutedsl.py does); a mismatched E4M3 clamp silently
+    # rescales the tensor. torch.full keeps the scale on device, so CUDA graph
+    # capture stays legal.
     scale_inv = torch.full(
-        (1,), nvfp4_per_token_scale_inv(None), dtype=torch.float32, device=device
+        (1,),
+        nvfp4_per_token_scale_inv(current_nvfp4_4over6_config()),
+        dtype=torch.float32,
+        device=device,
     )
     x, x_scales, x_per_token_scale = nvfp4_quantize(
         hidden_states,

@@ -14,6 +14,10 @@ _HAS_MASKED_GEMM_FUSED_SWIGLU_PARAMS = all(
     for name in (
         "activation_type",
         "a_per_token_scale",
+        "alpha_up",
+        "swiglu_alpha",
+        "swiglu_beta",
+        "swiglu_limit",
         "out_scale",
         "out_global_scale",
     )
